@@ -1,0 +1,119 @@
+(function () {
+  if (window.__p2s) return;
+  window.__p2s = true;
+  const PH = /01\d{9}/g;
+  const cbs = {};
+  window.__p2sDone = function (id, res) { if (cbs[id]) { cbs[id](res); delete cbs[id]; } };
+  function sendRows(rows) {
+    return new Promise(function (resolve) {
+      const id = String(Date.now()) + Math.random();
+      cbs[id] = resolve;
+      AndroidSheet.send(JSON.stringify(rows), id);
+    });
+  }
+
+  function toast(msg, ok) {
+    const d = document.createElement("div");
+    d.textContent = msg;
+    d.style.cssText = "position:fixed;left:50%;top:18px;transform:translateX(-50%);z-index:999999;padding:10px 16px;border-radius:8px;font:14px sans-serif;color:#fff;box-shadow:0 2px 8px #0004;background:" + (ok ? "#16a34a" : "#dc2626");
+    document.body.appendChild(d);
+    setTimeout(function () { d.remove(); }, 4000);
+  }
+
+  function findRows() {
+    const out = [], seen = new Set();
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = w.nextNode())) {
+      if (!/01\d{9}/.test(n.nodeValue)) continue;
+      let el = n.parentElement, best = null;
+      while (el && el !== document.body) {
+        const t = el.innerText || "";
+        const ph = new Set(t.match(PH) || []);
+        if (ph.size > 1) break;
+        if (/COD/.test(t)) best = el;
+        el = el.parentElement;
+      }
+      if (best && !seen.has(best)) { seen.add(best); out.push(best); }
+    }
+    return out;
+  }
+
+  function parse(el) {
+    const t = el.innerText || "";
+    const lines = t.split("\n").map(function (s) { return s.trim(); }).filter(Boolean);
+    const phone = (t.match(/01\d{9}/) || [""])[0];
+    const idx = lines.findIndex(function (l) { return l.includes(phone); });
+    let name = lines[idx - 2] || "";
+    if (!name || /^(Type|COD|Charge|Discount)/i.test(name)) name = lines[idx - 1] || "";
+    const id = (t.match(/\b[A-Z]{1,3}\d{6}[A-Z0-9]{5,8}\b/) || [""])[0];
+    const cod = (t.match(/COD\s*৳?\s*([\d,]+)/) || [])[1] || "";
+    const cb = el.querySelector("input[type=checkbox]");
+    return { id: id, name: name, phone: phone, price: Number(cod.replace(/,/g, "")) || 0, checked: !!(cb && cb.checked) };
+  }
+
+  // ---- লিস্ট পেজ: বাটন ----
+  const btn = document.createElement("button");
+  btn.textContent = "📋 Sheet-এ পাঠান";
+  btn.style.cssText = "position:fixed;right:10px;bottom:70px;z-index:999999;background:#16a34a;color:#fff;border:0;border-radius:8px;padding:10px 14px;font-size:14px;box-shadow:0 2px 8px #0004";
+  document.body.appendChild(btn);
+  function syncBtn() { btn.style.display = location.pathname.indexOf("/courier/orders/list") >= 0 ? "block" : "none"; }
+  syncBtn(); setInterval(syncBtn, 800);
+
+  btn.onclick = async function () {
+    let rows = findRows().map(parse).filter(function (r) { return r.phone; });
+    const picked = rows.filter(function (r) { return r.checked; });
+    if (picked.length) rows = picked;
+    if (!rows.length) { toast("কোনো parcel পাওয়া যায়নি", false); return; }
+    const sample = rows.slice(0, 3).map(function (r) { return r.name + " | " + r.phone + " | " + r.price; }).join("\n");
+    if (!confirm(rows.length + "টা parcel শীটে পাঠাবো?\n\nপ্রথম কয়েকটা:\n" + sample)) return;
+    btn.disabled = true; btn.textContent = "পাঠানো হচ্ছে...";
+    const res = await sendRows(rows);
+    btn.disabled = false; btn.textContent = "📋 Sheet-এ পাঠান";
+    toast(res, /যোগ/.test(res));
+  };
+
+  // ---- অর্ডার তৈরির পেজ: Save সফল হলে নিজে নিজে ----
+  function val(testid, name) {
+    const el = document.querySelector('[data-testid="' + testid + '"]') || document.querySelector('[name="' + name + '"]');
+    return el ? String(el.value || "").trim() : "";
+  }
+  function normPhone(p) {
+    p = p.replace(/[^\d]/g, "");
+    if (p.indexOf("88") === 0) p = p.slice(2);
+    if (/^1\d{9}$/.test(p)) p = "0" + p;
+    return p;
+  }
+  let busy = false;
+  function watchSubmit() {
+    if (location.pathname.indexOf("/courier/orders/create") < 0) return;
+    const snap = {
+      name: val("order-recipient-name", "recipient_name"),
+      phone: normPhone(val("order-recipient-phone", "recipient_phone")),
+      price: Number(val("order-amount-to-collect", "")) || 0
+    };
+    if (busy || !/^01\d{9}$/.test(snap.phone) || !snap.name) return;
+    busy = true;
+    const okRe = /(created|placed|submitted|saved)\s+successfully|successfully\s+(created|placed|submitted|saved)|order\s+created/i;
+    const before = document.body.innerText;
+    const t0 = Date.now();
+    const timer = setInterval(async function () {
+      const left = location.pathname.indexOf("/courier/orders/create") < 0;
+      const now = document.body.innerText;
+      const okText = okRe.test(now) && !okRe.test(before);
+      if (left || okText) {
+        clearInterval(timer);
+        const res = await sendRows([snap]);
+        toast(res, /যোগ/.test(res));
+        busy = false;
+      } else if (Date.now() - t0 > 20000) {
+        clearInterval(timer);
+        busy = false;
+      }
+    }, 500);
+  }
+  document.addEventListener("click", function (ev) {
+    const b = ev.target.closest && ev.target.closest('[data-testid="form-submit"]');
+    if (b) watchSubmit();
+  }, true);
+})();
